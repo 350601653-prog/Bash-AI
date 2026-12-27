@@ -68,6 +68,29 @@ workflows:
           }
           prepare_metal
           echo "Metal compile and link passed for iPhoneOS."
+
+          # Allow SwiftPM build plugins (e.g. mlx-swift CudaBuild) and macros in headless CI.
+          defaults write com.apple.dt.Xcode IDESkipPackagePluginFingerprintValidatation -bool YES
+          defaults write com.apple.dt.Xcode IDESkipPackagePluginFingerprintValidation -bool YES
+          defaults write com.apple.dt.Xcode IDESkipMacroFingerprintValidation -bool YES
+          mkdir -p build/bin
+          cat > build/bin/xcodebuild <<'EOF'
+          #!/bin/bash
+          set -euo pipefail
+          skip_flags=0
+          for arg in "$@"; do
+            if [[ "$arg" == "-scheme" || "$arg" == "-project" || "$arg" == "-workspace" ]]; then
+              skip_flags=1
+              break
+            fi
+          done
+          if [[ "$skip_flags" -eq 1 ]]; then
+            exec /usr/bin/xcodebuild -skipPackagePluginValidation -skipMacroValidation "$@"
+          else
+            exec /usr/bin/xcodebuild "$@"
+          fi
+          EOF
+          chmod +x build/bin/xcodebuild
       - &test
         name: Test the chat core and check project files
         script: bash Scripts/check.sh
@@ -75,6 +98,7 @@ workflows:
         script: |
           #!/bin/bash
           set -euo pipefail
+          export PATH="$PWD/build/bin:$PATH"
           if [[ -s build/Metal.xcconfig ]]; then export XCODE_XCCONFIG_FILE="$PWD/build/Metal.xcconfig"; fi
           bash Scripts/unsigned.sh 2>&1 | tee build/xcodebuild.log
     artifacts:
@@ -121,6 +145,7 @@ workflows:
         script: |
           #!/bin/bash
           set -euo pipefail
+          export PATH="$PWD/build/bin:$PATH"
           if [[ -s build/Metal.xcconfig ]]; then export XCODE_XCCONFIG_FILE="$PWD/build/Metal.xcconfig"; fi
           xcode-project build-ipa --project BashAI.xcodeproj --scheme BashAI
           shopt -s nullglob
