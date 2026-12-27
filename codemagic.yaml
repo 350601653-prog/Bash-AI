@@ -1,0 +1,136 @@
+# yaml-language-server: $schema=https://codemagic.io/codemagic-schema.json
+# Start builds manually. Neither workflow publishes the app or fetches model weights.
+workflows:
+  ios-unsigned:
+    name: Bash AI - Unsigned IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      xcode: "26.4"
+    scripts:
+      - &prepare
+        name: Prepare Metal v2 - refresh, compile and link
+        script: |
+          #!/bin/bash
+          set -euo pipefail
+          # On iPad, the repository can contain just this YAML and the source ZIP.
+          if [[ ! -f BashAI.xcodeproj/project.pbxproj && -f BashAI-Codemagic.zip ]]; then
+            unzip -qn BashAI-Codemagic.zip -x codemagic.yaml
+          fi
+          if [[ ! -f BashAI.xcodeproj/project.pbxproj || ! -f Scripts/check.sh ]]; then
+            echo "请把工程内容放在仓库根目录，或把 BashAI-Codemagic.zip 和 codemagic.yaml 放在同一级。" >&2
+            exit 1
+          fi
+          xcodebuild -version
+          swift --version
+          xcrun --sdk iphoneos --show-sdk-version
+          mkdir -p build
+          cat > build/probe.metal <<'MSL'
+          #include <metal_stdlib>
+          using namespace metal;
+          kernel void bash_ai_probe(device float *out [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+              out[i] = 0.0f;
+          }
+          MSL
+          refresh_metal() {
+            # Refresh the active user's component mapping before resolving tools.
+            xcodebuild -showComponent MetalToolchain -json > build/metal.json || true
+            xcrun --kill-cache || true
+          }
+          probe_metal() {
+            xcrun --no-cache "$@" --sdk iphoneos metal -c build/probe.metal -o build/probe.air &&
+            xcrun --no-cache "$@" --sdk iphoneos metallib build/probe.air -o build/probe.metallib &&
+            test -s build/probe.metallib
+          }
+          prepare_metal() {
+            refresh_metal
+            if probe_metal > build/metal-probe.log 2>&1; then return 0; fi
+            echo "Checking the Metal component for this Xcode installation..."
+            xcodebuild -downloadComponent MetalToolchain
+            for delay in 0 2 5 10; do
+              sleep "$delay"
+              refresh_metal
+              if probe_metal > build/metal-probe.log 2>&1; then return 0; fi
+              identifier=$(python3 -c 'import json; print(json.load(open("build/metal.json")).get("toolchainIdentifier") or "")' 2>/dev/null || true)
+              if [[ "$identifier" =~ ^[A-Za-z0-9._-]+$ ]] &&
+                 probe_metal --toolchain "$identifier" > build/metal-explicit.log 2>&1; then
+                echo "Metal ready via $identifier"
+                # Apply to Xcode builds only. Swift tests keep the default toolchain.
+                printf 'TOOLCHAINS = %s $(inherited)\n' "$identifier" > build/Metal.xcconfig
+                return 0
+              fi
+            done
+            xcodebuild -showComponent MetalToolchain || true
+            xcrun --no-cache --sdk iphoneos --find metal || true
+            cat build/metal*.log >&2
+            echo "Metal probe failed after component refresh and retries." >&2
+            return 1
+          }
+          prepare_metal
+          echo "Metal compile and link passed for iPhoneOS."
+      - &test
+        name: Test the chat core and check project files
+        script: bash Scripts/check.sh
+      - name: Build arm64 Release without a signing identity
+        script: |
+          #!/bin/bash
+          set -euo pipefail
+          if [[ -s build/Metal.xcconfig ]]; then export XCODE_XCCONFIG_FILE="$PWD/build/Metal.xcconfig"; fi
+          bash Scripts/unsigned.sh 2>&1 | tee build/xcodebuild.log
+    artifacts:
+      - build/BashAI-unsigned.ipa
+      - build/xcodebuild.log
+
+  ios-ad-hoc:
+    name: Bash AI - Ad Hoc IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    inputs:
+      bundle_id:
+        description: "已登记的 App Bundle ID，须与 Ad Hoc 描述文件一致"
+        type: string
+    environment:
+      xcode: "26.4"
+      ios_signing:
+        distribution_type: ad_hoc
+        bundle_identifier: ${{ inputs.bundle_id }}
+      vars:
+        BUNDLE_ID: ${{ inputs.bundle_id }}
+    scripts:
+      - *prepare
+      - *test
+      - name: Match the project to the Ad Hoc profile
+        script: |
+          #!/bin/bash
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+          bundle = os.environ["BUNDLE_ID"]
+          if not re.fullmatch(r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+", bundle):
+              raise SystemExit("请填写完整的 App Bundle ID，不含 Team ID、空格或通配符。")
+          project = Path("BashAI.xcodeproj/project.pbxproj")
+          data, count = re.subn(r"PRODUCT_BUNDLE_IDENTIFIER = [^;]+;",
+                                f"PRODUCT_BUNDLE_IDENTIFIER = {bundle};", project.read_text())
+          if count != 2:
+              raise SystemExit("预期 BashAI 目标有 Debug 和 Release 两个 Bundle ID 设置，请检查工程。")
+          project.write_text(data)
+          PY
+          xcode-project use-profiles --project BashAI.xcodeproj
+      - name: Archive, export and verify the signed IPA
+        script: |
+          #!/bin/bash
+          set -euo pipefail
+          if [[ -s build/Metal.xcconfig ]]; then export XCODE_XCCONFIG_FILE="$PWD/build/Metal.xcconfig"; fi
+          xcode-project build-ipa --project BashAI.xcodeproj --scheme BashAI
+          shopt -s nullglob
+          packages=(build/ios/ipa/*.ipa)
+          if [[ ${#packages[@]} -ne 1 ]]; then
+            echo "未找到唯一的 Ad Hoc IPA，请检查归档和签名日志。" >&2
+            exit 1
+          fi
+          python3 Scripts/verify_ipa.py "${packages[0]}" --ad-hoc --bundle-id "$BUNDLE_ID"
+          mv "${packages[0]}" build/BashAI-ad-hoc.ipa
+    artifacts:
+      - build/BashAI-ad-hoc.ipa
+      - /tmp/xcodebuild_logs/*.log
