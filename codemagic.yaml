@@ -104,38 +104,53 @@ workflows:
         script: |
           #!/bin/bash
           set -euo pipefail
-          # Fix macOS /var -> /private/var symlink mismatch in Swift temp-dir tests.
+          mkdir -p build
+          # Normalize both sides of ModelCheck path assertions (/var vs /private/var on macOS).
           python3 - <<'PY'
           import re
           from pathlib import Path
 
-          test_dir = Path("Core/Tests/BashAICoreTests")
-          patched = 0
-          for path in sorted(test_dir.glob("*.swift")):
+          path = Path("Core/Tests/BashAICoreTests/RegressionTests.swift")
+          if path.exists():
               text = path.read_text(encoding="utf-8")
-              updated = re.sub(
-                  r"(?<!\\)\.temporaryDirectory(?!\s*=|\.resolvingSymlinksInPath\(\))",
-                  ".temporaryDirectory.resolvingSymlinksInPath()",
+              helper = (
+                  "    private func canonicalPath(_ url: URL?) -> String? {\n"
+                  "        guard let p = url?.standardizedFileURL.resolvingSymlinksInPath().path else { return nil }\n"
+                  "        for prefix in [\"/private/var\", \"/private/tmp\", \"/private/etc\"] {\n"
+                  "            if p == prefix || p.hasPrefix(prefix + \"/\") {\n"
+                  "                return String(p.dropFirst(\"/private\".count))\n"
+                  "            }\n"
+                  "        }\n"
+                  "        return p\n"
+                  "    }\n"
+              )
+              if "func canonicalPath(" not in text:
+                  text, n = re.subn(
+                      r"(final class RegressionTests:\s*XCTestCase\s*\{)",
+                      lambda m: m.group(1) + "\n" + helper,
+                      text,
+                      count=1,
+                  )
+                  if n == 0:
+                      print("Warning: RegressionTests class declaration not found.")
+              text, c1 = re.subn(
+                  r"XCTAssertEqual\(\s*try\s+ModelCheck\.find\(in:\s*root\)\?\.path\s*,\s*model\.path\s*\)",
+                  "XCTAssertEqual(canonicalPath(try ModelCheck.find(in: root)), canonicalPath(model))",
                   text,
               )
-              if "URL(fileURLWithPath: NSTemporaryDirectory()).resolvingSymlinksInPath()" not in updated:
-                  updated = re.sub(
-                      r"\bNSTemporaryDirectory\(\)",
-                      '(URL(fileURLWithPath: NSTemporaryDirectory()).resolvingSymlinksInPath().path + "/")',
-                      updated,
-                  )
-              if updated != text:
-                  path.write_text(updated, encoding="utf-8")
-                  patched += 1
-                  print(f"Normalized temp path symlinks in {path}")
-          if patched == 0:
-              print("No temporaryDirectory/NSTemporaryDirectory pattern patched.")
+              text, c2 = re.subn(
+                  r"XCTAssertEqual\(\s*try\s+ModelCheck\.find\(in:\s*model\)\?\.path\s*,\s*model\.path\s*\)",
+                  "XCTAssertEqual(canonicalPath(try ModelCheck.find(in: model)), canonicalPath(model))",
+                  text,
+              )
+              path.write_text(text, encoding="utf-8")
+              print(f"Patched RegressionTests.swift: root={c1}, model={c2}")
+          else:
+              print("RegressionTests.swift not found; skipping patch.")
           PY
-          if ! bash Scripts/check.sh; then
-            if [[ -f Core/Tests/BashAICoreTests/RegressionTests.swift ]]; then
-              echo "--- RegressionTests.swift (first 45 lines) ---"
-              head -n 45 Core/Tests/BashAICoreTests/RegressionTests.swift
-            fi
+          if ! bash Scripts/check.sh 2>&1 | tee build/check.log; then
+            echo "=== Summary of failures ==="
+            grep -nE "error:|failed|FAIL|Assertion" build/check.log | tail -n 30 || true
             exit 1
           fi
       - name: Build arm64 Release without a signing identity
